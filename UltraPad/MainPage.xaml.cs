@@ -507,6 +507,8 @@ namespace UltraPad
             bool changed = _isEditorDark != dark;
             _isEditorDark = dark;
             EditorContainer.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
+            // the dashed guide line from the ruler is drawn over the page, so it follows the page color
+            RulerGuideCanvas.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
             PrintSubItem.IsEnabled = !dark;
 
             if (recolor && changed)
@@ -539,6 +541,12 @@ namespace UltraPad
                 int end = target?.EndPosition ?? doc.GetRange(0, TextConstants.MaxUnitCount).EndPosition;
                 if (end <= start) return;
 
+                // one screen update and one undo step for the whole recolor instead of one per run of
+                // text (this is what made switching the editor color lag)
+                doc.BatchDisplayUpdates();
+                doc.BeginUndoGroup();
+                try
+                {
                 ITextRange run = doc.GetRange(start, start);
                 int guard = 0;
                 while (run.EndPosition < end && guard++ < 200000)
@@ -548,7 +556,8 @@ namespace UltraPad
                     if (run.EndPosition > end) run.EndPosition = end;
                     if (run.EndPosition <= before) break;
 
-                    Color c = run.CharacterFormat.ForegroundColor;
+                    ITextCharacterFormat format = run.CharacterFormat;
+                    Color c = format.ForegroundColor;
                     // text without its own color ("automatic") reports a transparent color; it is
                     // drawn black on the page, so it counts as black here
                     bool automatic = c.A == 0;
@@ -557,9 +566,15 @@ namespace UltraPad
                         : (c.R == from.R && c.G == from.G && c.B == from.B);
                     if (matches)
                     {
-                        run.CharacterFormat.ForegroundColor = to;
+                        format.ForegroundColor = to;
                     }
                     run.Collapse(false);
+                }
+                }
+                finally
+                {
+                    doc.EndUndoGroup();
+                    doc.ApplyDisplayUpdates();
                 }
             }
             catch (Exception ex)
@@ -1268,9 +1283,13 @@ namespace UltraPad
             {
                 Editor.SelectionHighlightColorWhenNotFocused = new SolidColorBrush(highlight.Color) { Opacity = 0.6 };
             }
-            _selectionBar = new Microsoft.UI.Xaml.Controls.TextCommandBarFlyout();
-            _selectionBar.Opened += (s, e) => ApplyThemeToOpenPopups();
+            // no floating Bold / Italic / Underline / ... bar over selected text: WordPad has none,
+            // and the ribbon and the context menu already have all of it
+            _selectionBar = null;
+            _selectionSetupDone = true;
         }
+
+        private bool _selectionSetupDone;
 
         private void ShowSelectionBar(Point position)
         {
@@ -3208,7 +3227,7 @@ namespace UltraPad
 
         private void Editor_Loaded(object sender, RoutedEventArgs e)
         {
-            if (_selectionBar == null) SetupSelectionBar();
+            if (!_selectionSetupDone) SetupSelectionBar();
             var format = Editor.Document.GetDefaultParagraphFormat();
             format.ListStart = 1;
             Editor.Document.SetDefaultParagraphFormat(format);
