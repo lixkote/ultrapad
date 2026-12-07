@@ -222,7 +222,7 @@ namespace UltraPad
             EditorContextMenu.Opening += EditorContextMenu_Opening;
 
             _pictureAdorner = new PictureAdorner(Editor, PictureAdornerCanvas);
-            Editor.BringIntoViewRequested += (snd, args) => { if (_pictureAdorner?.IsDragging ?? false) args.Handled = true; };
+            Editor.BringIntoViewRequested += Editor_BringIntoViewRequested;
 
             Editor.AddHandler(UIElement.DoubleTappedEvent, new DoubleTappedEventHandler(Editor_DoubleTappedAll), true);
             Window.Current.Activated += Window_Activated;
@@ -244,7 +244,7 @@ namespace UltraPad
 
             TextRuler.GuideChanged += TextRuler_GuideChanged;
             TextRuler.ParagraphDialogRequested += (s, e) => pararibbontoolbar.ShowParagraphDialog();
-            TextRuler.TabsDialogRequested += async (s, e) => await pararibbontoolbar.ShowTabsDialogAsync();
+            // (no Tabs dialog from the ruler: WordPad doesn't open it from there)
 
             var toolbarAccelerator = new KeyboardAccelerator { Key = VirtualKey.F1, Modifiers = VirtualKeyModifiers.Control };
             toolbarAccelerator.Invoked += (s, a) => { SetToolbarAutoHide(!_toolbarAutoHide); a.Handled = true; };
@@ -2503,7 +2503,9 @@ namespace UltraPad
 
         private void editor_SelectionChanged(object sender, RoutedEventArgs e)
         {
-            QueueCaretIntoView();
+            // while selecting with the mouse (dragging, or the wheel with the button held) the view is
+            // already scrolled by that; following the caret here as well made it jump back and forth
+            if (!_selectingWithMouse && !_wheelSelecting) QueueCaretIntoView();
             HideSelectionBarIfCollapsed();
 
             if (Editor.Document.Selection.CharacterFormat.Size > 0)
@@ -3029,6 +3031,23 @@ namespace UltraPad
             }
         }
 
+        // When the editor gets the focus (a click on the page after scrolling down), Windows asks the
+        // page's scroll viewer to show the whole editor, which scrolled back to the top of the document.
+        // Only requests for a small area (the caret while typing or moving it) are let through.
+        private void Editor_BringIntoViewRequested(Windows.UI.Xaml.UIElement sender, Windows.UI.Xaml.BringIntoViewRequestedEventArgs args)
+        {
+            if (_pictureAdorner?.IsDragging ?? false)
+            {
+                args.Handled = true;
+                return;
+            }
+
+            Windows.Foundation.Rect target = args.TargetRect;
+            bool wholeEditor = args.TargetElement == Editor
+                && (target.IsEmpty || target.Height >= Editor.ActualHeight - 1 || target.Height > RichTextScrollView.ViewportHeight);
+            if (wholeEditor) args.Handled = true;
+        }
+
         private void ContextListStylesGrid_Loaded(object sender, Windows.UI.Xaml.RoutedEventArgs e)
         {
             UltraPad.UltraPadUI.Ribbon.ParagraphToolbar.HighlightCurrentListStyle(sender as Windows.UI.Xaml.Controls.Panel, Editor);
@@ -3133,7 +3152,12 @@ namespace UltraPad
                 {
                     if (!withoutFocusNow && FocusManager.GetFocusedElement() != Editor) return;
                     ITextSelection sel = Editor.Document.Selection;
-                    ITextRange caret = Editor.Document.GetRange(sel.EndPosition, sel.EndPosition);
+                    // the end of the selection the user is moving (the caret), not always the end of
+                    // the text: a selection made upwards has its active end at the start, and showing
+                    // its far end threw the view to the bottom of it
+                    bool startActive = (sel.Options & SelectionOptions.StartActive) == SelectionOptions.StartActive;
+                    int caretPosition = startActive ? sel.StartPosition : sel.EndPosition;
+                    ITextRange caret = Editor.Document.GetRange(caretPosition, caretPosition);
                     caret.GetRect(PointOptions.ClientCoordinates, out Rect r, out _);
                     if (r.Height <= 0) return;
                     Rect v = EditorCoordinates.FromClient(Editor, RichTextScrollView, r);
