@@ -15,7 +15,7 @@
   <Identity
     Name="Lixkote.UltraPad"
     Publisher="CN=5AAC97DF-DD5F-4C50-89F4-05CB44FB9D51"
-    Version="11.2611.226.0" />
+    Version="11.2612.228.0" />
 
   <mp:PhoneIdentity PhoneProductId="93cf517a-e6c6-4f97-9fe4-3f1cf055e6e2" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
 
