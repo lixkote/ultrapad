@@ -320,16 +320,47 @@ namespace setup
             return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
         }
 
-        HRESULT hr = ReadPackage(apps.front(), payload.App);
-        if (FAILED(hr))
+        // File names don't matter (UltraPadApp_<version>_x64.msixbundle, UltraPad_..., anything);
+        // if several packages were left in the folder, the newest version is installed.
+        HRESULT hr = E_FAIL;
+        bool found = false;
+        for (auto const& path : apps)
         {
-            Log(L"Could not read %s: 0x%08X", apps.front().c_str(), static_cast<unsigned>(hr));
-            return hr;
+            setup::PackageFile candidate;
+            HRESULT readResult = ReadPackage(path, candidate);
+            if (FAILED(readResult))
+            {
+                Log(L"Could not read %s: 0x%08X", path.c_str(), static_cast<unsigned>(readResult));
+                hr = readResult;
+                continue;
+            }
+            if (!found || candidate.Version > payload.App.Version)
+            {
+                payload.App = candidate;
+                found = true;
+            }
         }
+        if (!found) return hr;
         Log(L"Package %s %s (%s)", payload.App.Name.c_str(), VersionString(payload.App.Version).c_str(), payload.App.FamilyName.c_str());
 
+        // the certificate with the same name as the package if there is one
+        // (UltraPadApp_11.2612.228.0_x64.cer next to UltraPadApp_11.2612.228.0_x64.msixbundle), else any
         auto certificates = FindFiles(folder, { L".cer" });
-        if (!certificates.empty()) payload.Certificate = certificates.front();
+        if (!certificates.empty())
+        {
+            payload.Certificate = certificates.front();
+            std::wstring appPath = payload.App.Path;
+            std::wstring appStem = appPath.substr(0, appPath.find_last_of(L'.'));
+            for (auto const& certificate : certificates)
+            {
+                std::wstring certificateStem = certificate.substr(0, certificate.find_last_of(L'.'));
+                if (_wcsicmp(certificateStem.c_str(), appStem.c_str()) == 0)
+                {
+                    payload.Certificate = certificate;
+                    break;
+                }
+            }
+        }
 
         uint32_t architecture = NativeArchitecture();
         std::wstring dependencies = folder + L"\\Dependencies";
