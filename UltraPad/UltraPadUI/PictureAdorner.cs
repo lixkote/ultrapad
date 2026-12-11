@@ -42,6 +42,7 @@ namespace UltraPad.UltraPadUI
         private string _dragRtf;
         private PictureHelper.PictureInfo _dragInfo;
         private double _dragWidth, _dragHeight;
+        private double _dragMaxWidth = double.PositiveInfinity;
         private double _pendingWidth, _pendingHeight;
         private int _appliedScaleX, _appliedScaleY;
         private bool _undoGroupOpen;
@@ -655,6 +656,20 @@ namespace UltraPad.UltraPadUI
             _pendingWidth = _dragWidth;
             _pendingHeight = _dragHeight;
 
+            // The editor cuts pictures off at the right edge of the text area, so the frame can't be
+            // pulled further than that (a picture that is already wider can't be made wider)
+            _dragMaxWidth = double.PositiveInfinity;
+            try
+            {
+                Point left = _canvas.TransformToVisual(_editor).TransformPoint(new Point(_dragRect.X, _dragRect.Y));
+                double textRight = _editor.ActualWidth - _editor.Padding.Right - _editor.BorderThickness.Right;
+                double room = textRight - left.X;
+                if (room > MinSize) _dragMaxWidth = Math.Max(room, _dragWidth);
+            }
+            catch
+            {
+            }
+
             _dragRtf = null;
             if (PictureHelper.TryGetPicture(_editor, _start, out _dragInfo, out string rtf))
             {
@@ -715,10 +730,17 @@ namespace UltraPad.UltraPadUI
 
             bool corner = _dragHandle % 2 == 0;
             bool shift = (Window.Current.CoreWindow.GetKeyState(Windows.System.VirtualKey.Shift) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
-            if (corner && !shift && _dragWidth > 0 && _dragHeight > 0)
+            bool keepRatio = corner && !shift && _dragWidth > 0 && _dragHeight > 0;
+            if (keepRatio)
             {
                 double ratio = _dragHeight / _dragWidth;
                 if (w * ratio > h) h = w * ratio; else w = h / ratio;
+            }
+
+            if (w > _dragMaxWidth)
+            {
+                w = _dragMaxWidth;
+                if (keepRatio) h = w * _dragHeight / _dragWidth;
             }
 
             _pendingWidth = w;
