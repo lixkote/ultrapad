@@ -85,14 +85,14 @@ namespace UltraPad.Helpers
 
         public static string LastError { get; private set; }
 
-        public static async Task<bool> InsertFileAsync(RichEditBox editor, StorageFile file, bool selectPicture = true)
+        public static async Task<bool> InsertFileAsync(RichEditBox editor, StorageFile file, bool selectPicture = true, bool fitToPage = true)
         {
             if (file == null) return false;
             IRandomAccessStream stream = await file.OpenAsync(FileAccessMode.Read);
-            return await InsertAsync(editor, stream, file.FileType, selectPicture);
+            return await InsertAsync(editor, stream, file.FileType, selectPicture, fitToPage);
         }
 
-        public static async Task<bool> InsertAsync(RichEditBox editor, IRandomAccessStream source, string fileType, bool selectPicture)
+        public static async Task<bool> InsertAsync(RichEditBox editor, IRandomAccessStream source, string fileType, bool selectPicture, bool fitToPage = true)
         {
             LastError = null;
             uint pixelWidth, pixelHeight;
@@ -138,7 +138,7 @@ namespace UltraPad.Helpers
 
             double maxWidth = GetTextAreaWidth(editor);
             bool downscaled = false;
-            if (maxWidth > 16 && width > maxWidth)
+            if (fitToPage && maxWidth > 16 && width > maxWidth)
             {
                 height = height * maxWidth / width;
                 width = maxWidth;
@@ -146,6 +146,23 @@ namespace UltraPad.Helpers
             }
             int w = Math.Max(1, (int)Math.Round(width));
             int h = Math.Max(1, (int)Math.Round(height));
+
+            // A picture wider than the page is shrunk to fit, like in WordPad. Leaving the shrinking
+            // to the editor made it blurry: it draws the picture with plain bilinear filtering, which
+            // smears text in screenshots. WordPad shrinks with a proper filter, so do the same here:
+            // resample the picture once, with a high quality filter, to exactly the number of screen
+            // pixels it will cover, and insert that, so the editor draws it pixel for pixel.
+            if (downscaled)
+            {
+                IRandomAccessStream resampled = await ResampleToFitAsync(decoder, pixelWidth, pixelHeight, maxWidth, scale);
+                if (resampled != null)
+                {
+                    source = resampled;
+                    fileType = ".png";
+                    w = _resampledDipWidth;
+                    h = _resampledDipHeight;
+                }
+            }
 
             // With display scaling (150% etc.) the size in DIPs is rounded, so a 328 px screenshot was
             // drawn 328.5 px wide and smoothed over half pixels: text in it looked thicker and paler
@@ -224,6 +241,53 @@ namespace UltraPad.Helpers
                 LastError = (firstError != null ? firstError.Message + "\n" : "") + ex.Message;
                 Debug.WriteLine("ImageInsertHelper.InsertAsync: " + LastError);
                 return false;
+            }
+        }
+
+        private static int _resampledDipWidth, _resampledDipHeight;
+
+        private static async Task<IRandomAccessStream> ResampleToFitAsync(BitmapDecoder decoder, uint pixelWidth, uint pixelHeight, double maxWidthDip, double scale)
+        {
+            try
+            {
+                // the widest size that fits and is a whole number of screen pixels
+                int dipW = Math.Max(1, (int)Math.Floor(maxWidthDip));
+                while (dipW > 1 && Math.Abs(dipW * scale - Math.Round(dipW * scale)) > 0.01) dipW--;
+                int dipH = Math.Max(1, (int)Math.Round(pixelHeight * (double)dipW / pixelWidth));
+                uint targetW = (uint)Math.Max(1, Math.Round(dipW * scale));
+                uint targetH = (uint)Math.Max(1, Math.Round(dipH * scale));
+                if (targetW >= pixelWidth) return null;
+
+                // the scaling is applied before the EXIF rotation
+                bool rotated = decoder.OrientedPixelWidth != decoder.PixelWidth;
+                var transform = new BitmapTransform
+                {
+                    ScaledWidth = rotated ? targetH : targetW,
+                    ScaledHeight = rotated ? targetW : targetH,
+                    InterpolationMode = BitmapInterpolationMode.Fant
+                };
+                PixelDataProvider data = await decoder.GetPixelDataAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied,
+                    transform,
+                    ExifOrientationMode.RespectExifOrientation,
+                    ColorManagementMode.DoNotColorManage);
+                byte[] pixels = data.DetachPixelData();
+                if (pixels.Length < (long)targetW * targetH * 4) return null;
+
+                var stream = new InMemoryRandomAccessStream();
+                BitmapEncoder encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+                encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, targetW, targetH, 96, 96, pixels);
+                await encoder.FlushAsync();
+                stream.Seek(0);
+                _resampledDipWidth = dipW;
+                _resampledDipHeight = dipH;
+                return stream;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("ImageInsertHelper.ResampleToFitAsync: " + ex.Message);
+                return null;
             }
         }
 

@@ -142,7 +142,7 @@ namespace UltraPad.Helpers
             RoutedEventHandler handler = null;
             handler = (s, e) => { element.Loaded -= handler; tcs.TrySetResult(true); };
             element.Loaded += handler;
-            _ = Task.Delay(500).ContinueWith(_ => tcs.TrySetResult(false));
+            _ = Task.Delay(3000).ContinueWith(_ => tcs.TrySetResult(false));
             return tcs.Task;
         }
 
@@ -185,17 +185,33 @@ namespace UltraPad.Helpers
 
             RichEditBox box = CreatePageEditor(page, style);
             box.IsReadOnly = false;
-            try { box.Document.SetText(TextSetOptions.FormatRtf, rtf ?? string.Empty); } catch { }
+
+            // A page with a picture must not get its content before the box is part of the visual
+            // tree: the editor then creates the picture without a render target, and the app closed
+            // without any error as soon as the print preview or the print job built such a page. Such
+            // pages are filled in once the box is loaded, and not in the middle of the layout pass.
+            bool hasPicture = rtf != null && (rtf.IndexOf(@"\pict", StringComparison.Ordinal) >= 0 ||
+                                              rtf.IndexOf(@"\object", StringComparison.Ordinal) >= 0);
+            if (!hasPicture)
+            {
+                try { box.Document.SetText(TextSetOptions.FormatRtf, rtf ?? string.Empty); } catch { }
+            }
             box.IsReadOnly = true;
             box.Loaded += (s, e) =>
             {
-                try
+                void Fill()
                 {
-                    box.IsReadOnly = false;
-                    box.Document.SetText(TextSetOptions.FormatRtf, rtf ?? string.Empty);
-                    box.IsReadOnly = true;
+                    try
+                    {
+                        box.IsReadOnly = false;
+                        box.Document.SetText(TextSetOptions.FormatRtf, rtf ?? string.Empty);
+                        box.IsReadOnly = true;
+                    }
+                    catch { }
                 }
-                catch { }
+
+                if (hasPicture) _ = box.Dispatcher.RunAsync(CoreDispatcherPriority.Low, Fill);
+                else Fill();
             };
             paper.Children.Add(box);
 

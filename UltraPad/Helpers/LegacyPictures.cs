@@ -24,50 +24,180 @@ namespace UltraPad.Helpers
                 return rtf;
             }
 
-            var output = new StringBuilder(rtf.Length);
-            int i = 0;
-            while (i < rtf.Length)
+            // Old documents can be very large (every picture is an uncompressed bitmap written out as
+            // hex text), so this runs off the UI thread, finds the \nonshppict groups once instead of
+            // once per picture, and converts several pictures at the same time.
+            return await Task.Run(async () =>
             {
-                int pict = FindControlWord(rtf, "pict", i);
-                if (pict < 0) break;
-
-                int start = GroupStart(rtf, pict);
-                int end = start < 0 ? -1 : GroupEnd(rtf, start);
-                if (start < i || end < 0)
+                List<Tuple<int, int>> skipped = GroupRanges(rtf, "nonshppict");
+                var pieces = new List<object>();
+                var jobs = new List<Task<string>>();
+                int i = 0;
+                while (i < rtf.Length)
                 {
-                    output.Append(rtf, i, pict + 5 - i);
-                    i = pict + 5;
-                    continue;
-                }
+                    int pict = FindControlWord(rtf, "pict", i);
+                    if (pict < 0) break;
 
-                output.Append(rtf, i, start - i);
-                string block = rtf.Substring(start, end - start);
-                bool metafile = block.IndexOf(@"\wmetafile", StringComparison.Ordinal) >= 0 ||
-                                block.IndexOf(@"\emfblip", StringComparison.Ordinal) >= 0;
-
-                // Word puts a metafile copy in \nonshppict next to the real picture; the editor skips that group anyway
-                if (!metafile || InsideGroup(rtf, start, "nonshppict"))
-                {
-                    output.Append(block);
-                }
-                else
-                {
-                    string converted = null;
-                    try
+                    int start = GroupStart(rtf, pict);
+                    int end = start < 0 ? -1 : GroupEnd(rtf, start);
+                    if (start < i || end < 0)
                     {
-                        converted = await ConvertBlockAsync(block);
+                        pieces.Add(rtf.Substring(i, pict + 5 - i));
+                        i = pict + 5;
+                        continue;
                     }
-                    catch (Exception ex)
+
+                    pieces.Add(rtf.Substring(i, start - i));
+                    bool metafile = IndexOfInRange(rtf, @"\wmetafile", start, end) >= 0 ||
+                                    IndexOfInRange(rtf, @"\emfblip", start, end) >= 0;
+
+                    // Word puts a metafile copy in \nonshppict next to the real picture; the editor skips that group anyway
+                    if (!metafile || Inside(skipped, start))
                     {
-                        System.Diagnostics.Debug.WriteLine("LegacyPictures: " + ex.Message);
+                        pieces.Add(rtf.Substring(start, end - start));
                     }
-                    output.Append(converted ?? Placeholder);
+                    else
+                    {
+                        string block = rtf.Substring(start, end - start);
+                        Task<string> job = ConvertLimitedAsync(block, ConvertBlockAsync, Placeholder);
+                        jobs.Add(job);
+                        pieces.Add(job);
+                    }
+                    i = end;
                 }
-                i = end;
+                if (i < rtf.Length) pieces.Add(rtf.Substring(i));
+
+                await Task.WhenAll(jobs);
+                return Join(pieces, rtf.Length);
+            });
+        }
+
+        // WordPad shows "Some content is blocked" for pictures stored as PNG or JPEG and only draws
+        // them after "Unblock". It stores every picture itself as a Windows metafile that wraps the
+        // bitmap, which it trusts, so a document saved here does the same: \pngblip and \jpegblip
+        // pictures are written as \wmetafile8 with the bitmap inside, at the same size, scale and
+        // cropping. (Pictures are turned back into PNG when the document is opened again.)
+        public static async Task<string> ToWordPadPicturesAsync(string rtf)
+        {
+            if (string.IsNullOrEmpty(rtf) || (rtf.IndexOf(@"\pngblip", StringComparison.Ordinal) < 0 &&
+                                              rtf.IndexOf(@"\jpegblip", StringComparison.Ordinal) < 0))
+            {
+                return rtf;
             }
 
-            if (i < rtf.Length) output.Append(rtf, i, rtf.Length - i);
+            return await Task.Run(async () =>
+            {
+                var pieces = new List<object>();
+                var jobs = new List<Task<string>>();
+                int i = 0;
+                while (i < rtf.Length)
+                {
+                    int pict = FindControlWord(rtf, "pict", i);
+                    if (pict < 0) break;
+
+                    int start = GroupStart(rtf, pict);
+                    int end = start < 0 ? -1 : GroupEnd(rtf, start);
+                    if (start < i || end < 0)
+                    {
+                        pieces.Add(rtf.Substring(i, pict + 5 - i));
+                        i = pict + 5;
+                        continue;
+                    }
+
+                    pieces.Add(rtf.Substring(i, start - i));
+                    string block = rtf.Substring(start, end - start);
+                    bool blip = block.IndexOf(@"\pngblip", StringComparison.Ordinal) >= 0 ||
+                                block.IndexOf(@"\jpegblip", StringComparison.Ordinal) >= 0;
+                    if (!blip)
+                    {
+                        pieces.Add(block);
+                    }
+                    else
+                    {
+                        // if a picture can't be converted it is kept as it is
+                        Task<string> job = ConvertLimitedAsync(block, MetafileFromBlipAsync, block);
+                        jobs.Add(job);
+                        pieces.Add(job);
+                    }
+                    i = end;
+                }
+                if (i < rtf.Length) pieces.Add(rtf.Substring(i));
+
+                await Task.WhenAll(jobs);
+                return Join(pieces, rtf.Length);
+            });
+        }
+
+        private static readonly System.Threading.SemaphoreSlim Workers =
+            new System.Threading.SemaphoreSlim(Math.Max(1, Math.Min(4, Environment.ProcessorCount)));
+
+        private static async Task<string> ConvertLimitedAsync(string block, Func<string, Task<string>> convert, string fallback)
+        {
+            await Workers.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                return await Task.Run(() => convert(block)).ConfigureAwait(false) ?? fallback;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("LegacyPictures: " + ex.Message);
+                return fallback;
+            }
+            finally
+            {
+                Workers.Release();
+            }
+        }
+
+        private static string Join(List<object> pieces, int capacity)
+        {
+            var output = new StringBuilder(capacity);
+            foreach (object piece in pieces)
+            {
+                if (piece is string text) output.Append(text);
+                else if (piece is Task<string> job) output.Append(job.Result);
+            }
             return output.ToString();
+        }
+
+        private static int IndexOfInRange(string text, string value, int start, int end)
+        {
+            int count = end - start;
+            return count < value.Length ? -1 : text.IndexOf(value, start, count, StringComparison.Ordinal);
+        }
+
+        private static List<Tuple<int, int>> GroupRanges(string rtf, string word)
+        {
+            var ranges = new List<Tuple<int, int>>();
+            int from = 0;
+            while (true)
+            {
+                int found = FindControlWord(rtf, word, from);
+                if (found < 0) break;
+                int start = GroupStart(rtf, found);
+                if (start >= 0)
+                {
+                    int end = GroupEnd(rtf, start);
+                    if (end > start)
+                    {
+                        ranges.Add(Tuple.Create(start, end));
+                        from = end;
+                        continue;
+                    }
+                }
+                from = found + word.Length + 1;
+            }
+            return ranges;
+        }
+
+        private static bool Inside(List<Tuple<int, int>> ranges, int position)
+        {
+            foreach (Tuple<int, int> r in ranges)
+            {
+                if (position >= r.Item1 && position < r.Item2) return true;
+                if (r.Item1 > position) break;
+            }
+            return false;
         }
 
         private static int FindControlWord(string rtf, string word, int from)
@@ -107,23 +237,6 @@ namespace UltraPad.Helpers
                 else if (c == '}' && --depth == 0) return j + 1;
             }
             return -1;
-        }
-
-        private static bool InsideGroup(string rtf, int position, string word)
-        {
-            int from = 0;
-            while (true)
-            {
-                int found = FindControlWord(rtf, word, from);
-                if (found < 0 || found > position) return false;
-                int start = GroupStart(rtf, found);
-                if (start >= 0)
-                {
-                    int end = GroupEnd(rtf, start);
-                    if (end > position) return true;
-                }
-                from = found + word.Length + 1;
-            }
         }
 
         private sealed class PictureInfo
@@ -247,6 +360,138 @@ namespace UltraPad.Helpers
             }
             rtf.Append('}');
             return rtf.ToString();
+        }
+
+        private static async Task<string> MetafileFromBlipAsync(string block)
+        {
+            PictureInfo info = Parse(block);
+            if (info?.Data == null) return null;
+
+            byte[] pixels;
+            int width, height;
+            using (var input = new InMemoryRandomAccessStream())
+            {
+                await input.WriteAsync(info.Data.AsBuffer());
+                input.Seek(0);
+                BitmapDecoder decoder = await BitmapDecoder.CreateAsync(input);
+                width = (int)decoder.OrientedPixelWidth;
+                height = (int)decoder.OrientedPixelHeight;
+                if (width <= 0 || height <= 0 || width > 32767 || height > 32767) return null;
+                PixelDataProvider data = await decoder.GetPixelDataAsync(
+                    BitmapPixelFormat.Bgra8, BitmapAlphaMode.Straight, new BitmapTransform(),
+                    ExifOrientationMode.RespectExifOrientation, ColorManagementMode.DoNotColorManage);
+                pixels = data.DetachPixelData();
+            }
+            if (pixels.Length < (long)width * height * 4) return null;
+
+            // 24-bit DIB, bottom-up; transparent parts are put on white like WordPad does
+            int stride = (width * 3 + 3) & ~3;
+            long dibLength = 40L + (long)stride * height;
+            long recordWords = (28 + dibLength + 1) / 2;
+            long totalWords = 9 + 5 + 5 + recordWords + 3;
+            if (totalWords * 2 > int.MaxValue / 2) return null;
+
+            var wmf = new byte[totalWords * 2];
+            int o = 0;
+            // META_HEADER
+            W16(wmf, ref o, 1); W16(wmf, ref o, 9); W16(wmf, ref o, 0x0300);
+            W32(wmf, ref o, (uint)totalWords); W16(wmf, ref o, 0);
+            W32(wmf, ref o, (uint)recordWords); W16(wmf, ref o, 0);
+            // META_SETWINDOWORG (y, x) and META_SETWINDOWEXT (height, width)
+            W32(wmf, ref o, 5); W16(wmf, ref o, 0x020B); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
+            W32(wmf, ref o, 5); W16(wmf, ref o, 0x020C); W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width);
+            // META_STRETCHDIB: SRCCOPY, DIB_RGB_COLORS, source and destination rectangles, then the DIB
+            W32(wmf, ref o, (uint)recordWords); W16(wmf, ref o, 0x0F43);
+            W32(wmf, ref o, 0x00CC0020); W16(wmf, ref o, 0);
+            W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
+            W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
+            // BITMAPINFOHEADER
+            W32(wmf, ref o, 40); W32(wmf, ref o, (uint)width); W32(wmf, ref o, (uint)height);
+            W16(wmf, ref o, 1); W16(wmf, ref o, 24); W32(wmf, ref o, 0);
+            W32(wmf, ref o, (uint)((long)stride * height)); W32(wmf, ref o, 3780); W32(wmf, ref o, 3780);
+            W32(wmf, ref o, 0); W32(wmf, ref o, 0);
+            for (int y = height - 1; y >= 0; y--)
+            {
+                int row = o;
+                int src = y * width * 4;
+                for (int x = 0; x < width; x++, src += 4)
+                {
+                    int a = pixels[src + 3];
+                    if (a == 255)
+                    {
+                        wmf[row++] = pixels[src];
+                        wmf[row++] = pixels[src + 1];
+                        wmf[row++] = pixels[src + 2];
+                    }
+                    else
+                    {
+                        int white = 255 * (255 - a);
+                        wmf[row++] = (byte)((pixels[src] * a + white) / 255);
+                        wmf[row++] = (byte)((pixels[src + 1] * a + white) / 255);
+                        wmf[row++] = (byte)((pixels[src + 2] * a + white) / 255);
+                    }
+                }
+                o += stride;
+            }
+            if ((dibLength & 1) == 1) o++;
+            // META_EOF
+            W32(wmf, ref o, 3); W16(wmf, ref o, 0);
+
+            info.Words.TryGetValue("picwgoal", out int goalWidth);
+            info.Words.TryGetValue("pichgoal", out int goalHeight);
+            if (goalWidth <= 0 || goalHeight <= 0)
+            {
+                goalWidth = width * 15;
+                goalHeight = height * 15;
+            }
+
+            var rtf = new StringBuilder(wmf.Length * 2 + wmf.Length / 32 + 200);
+            rtf.Append(@"{\pict\wmetafile8");
+            // for metafiles \picw and \pich are in hundredths of a millimetre
+            rtf.Append(@"\picw").Append((int)Math.Round(width * 2540.0 / 96.0)).Append(@"\pich").Append((int)Math.Round(height * 2540.0 / 96.0));
+            rtf.Append(@"\picwgoal").Append(goalWidth).Append(@"\pichgoal").Append(goalHeight);
+            foreach (string word in new[] { "picscalex", "picscaley", "piccropl", "piccropr", "piccropt", "piccropb" })
+            {
+                if (info.Words.TryGetValue(word, out int value)) rtf.Append('\\').Append(word).Append(value);
+            }
+            rtf.Append("\r\n");
+            AppendHex(rtf, wmf);
+            rtf.Append('}');
+            return rtf.ToString();
+        }
+
+        private static void AppendHex(StringBuilder rtf, byte[] bytes)
+        {
+            const string digits = "0123456789abcdef";
+            var line = new char[130];
+            int n = 0;
+            for (int b = 0; b < bytes.Length; b++)
+            {
+                line[n++] = digits[bytes[b] >> 4];
+                line[n++] = digits[bytes[b] & 15];
+                if (n == 128)
+                {
+                    line[n++] = '\r';
+                    line[n++] = '\n';
+                    rtf.Append(line, 0, n);
+                    n = 0;
+                }
+            }
+            if (n > 0) rtf.Append(line, 0, n);
+        }
+
+        private static void W16(byte[] d, ref int o, ushort v)
+        {
+            d[o++] = (byte)v;
+            d[o++] = (byte)(v >> 8);
+        }
+
+        private static void W32(byte[] d, ref int o, uint v)
+        {
+            d[o++] = (byte)v;
+            d[o++] = (byte)(v >> 8);
+            d[o++] = (byte)(v >> 16);
+            d[o++] = (byte)(v >> 24);
         }
 
         private static ushort U16(byte[] d, int o) => (ushort)(d[o] | (d[o + 1] << 8));

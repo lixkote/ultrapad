@@ -112,6 +112,16 @@ namespace UltraPad
         private Point _lastPointerWindowPos;
         private ulong _lastWheelTimestamp;
 
+        // scrolling while a selection is dragged past the top or bottom of the page (like WordPad)
+        private Windows.UI.Xaml.DispatcherTimer _dragScrollTimer;
+        private int _dragAnchor = -1;
+
+        // the view only follows the caret when the user actually did something with it (typed,
+        // clicked, moved it); getting the focus back after switching windows isn't such a thing
+        private DateTime _lastCaretActivity = DateTime.MinValue;
+        private DateTime _suppressCaretRevealUntil = DateTime.MinValue;
+        private int _lastSelStart = -1, _lastSelEnd = -1;
+
         private readonly List<MenuFlyoutItemBase> _spellMenuItems = new List<MenuFlyoutItemBase>();
         private Point _lastRightClickPoint;
         private DateTime _lastRightClickTime = DateTime.MinValue;
@@ -127,13 +137,7 @@ namespace UltraPad
         private const string KeyToolbarAutoHide = "toolbarAutoHide";
         private const int MaxRecentFiles = 9;
 
-        public List<string> Fonts
-        {
-            get
-            {
-                return CanvasTextFormat.GetSystemFontFamilies().OrderBy(f => f).ToList();
-            }
-        }
+        public List<string> Fonts => UltraPad.Classes.FontClass.AllFonts();
 
         private static readonly double[] ZoomLevels = { 3, 2, 1.5, 1.25, 1, 0.75, 0.5, 0.25 };
         private bool _updatingZoomBox;
@@ -219,10 +223,11 @@ namespace UltraPad
             Editor.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(Editor_PointerReleasedAll), true);
             Editor.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(Editor_PointerReleasedAll), true);
             Editor.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(Editor_PointerWheelChangedAll), true);
+            Editor.AddHandler(UIElement.KeyDownEvent, new Windows.UI.Xaml.Input.KeyEventHandler(Editor_KeyDownActivity), true);
             EditorContextMenu.Opening += EditorContextMenu_Opening;
 
             _pictureAdorner = new PictureAdorner(Editor, PictureAdornerCanvas);
-            Editor.BringIntoViewRequested += (snd, args) => { if (_pictureAdorner?.IsDragging ?? false) args.Handled = true; };
+            Editor.BringIntoViewRequested += Editor_BringIntoViewRequested;
 
             Editor.AddHandler(UIElement.DoubleTappedEvent, new DoubleTappedEventHandler(Editor_DoubleTappedAll), true);
             Window.Current.Activated += Window_Activated;
@@ -244,7 +249,7 @@ namespace UltraPad
 
             TextRuler.GuideChanged += TextRuler_GuideChanged;
             TextRuler.ParagraphDialogRequested += (s, e) => pararibbontoolbar.ShowParagraphDialog();
-            TextRuler.TabsDialogRequested += async (s, e) => await pararibbontoolbar.ShowTabsDialogAsync();
+            // (no Tabs dialog from the ruler: WordPad doesn't open it from there)
 
             var toolbarAccelerator = new KeyboardAccelerator { Key = VirtualKey.F1, Modifiers = VirtualKeyModifiers.Control };
             toolbarAccelerator.Invoked += (s, a) => { SetToolbarAutoHide(!_toolbarAutoHide); a.Handled = true; };
@@ -478,6 +483,7 @@ namespace UltraPad
         private void Editor_TextChanged(object sender, RoutedEventArgs e)
         {
             if (_suppressDirty == 0 && DateTime.UtcNow > _ignoreTextChangedUntil) _isDirty = true;
+            if (FocusManager.GetFocusedElement() == Editor) NoteCaretActivity();
         }
 
         #endregion
@@ -1229,6 +1235,10 @@ namespace UltraPad
 
             _selectingWithMouse = point.PointerDevice.PointerDeviceType == Windows.Devices.Input.PointerDeviceType.Mouse && point.Properties.IsLeftButtonPressed;
             if (_selectingWithMouse) _selectionBar?.Hide();
+            NoteCaretActivity();
+            _suppressCaretRevealUntil = DateTime.MinValue;
+            _dragAnchor = -1;
+            if (_selectingWithMouse) StartDragScroll();
             SetLinkHover(null, false);
         }
 
@@ -1242,6 +1252,7 @@ namespace UltraPad
         {
             _wheelSelecting = false;
             _wheelAnchor = -1;
+            StopDragScroll();
 
             if (_selectingWithMouse)
             {
@@ -1475,28 +1486,135 @@ namespace UltraPad
             _ = Dispatcher.RunAsync(CoreDispatcherPriority.Low, UpdateWheelSelection);
         }
 
+        // Selecting with the mouse past the edge of the visible part of the page. The editor itself
+        // doesn't scroll there (the page scroll viewer does), and following its requests to show the
+        // caret made the view and the selection jump back and forth. Instead, while the button is held
+        // and the pointer is above or below the page area, the page scrolls on its own (faster the
+        // further away the pointer is) and the selection follows the text under the pointer.
+        private void StartDragScroll()
+        {
+            if (_dragScrollTimer == null)
+            {
+                _dragScrollTimer = new Windows.UI.Xaml.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+                _dragScrollTimer.Tick += DragScrollTimer_Tick;
+            }
+            _dragScrollTimer.Start();
+        }
+
+        private void StopDragScroll()
+        {
+            _dragScrollTimer?.Stop();
+            _dragAnchor = -1;
+        }
+
+        private void DragScrollTimer_Tick(object sender, object e)
+        {
+            if (!_selectingWithMouse || (_pictureAdorner?.IsDragging ?? false))
+            {
+                StopDragScroll();
+                return;
+            }
+            try
+            {
+                Windows.UI.Xaml.Controls.ScrollViewer outer = RichTextScrollView;
+                Point p = Window.Current.Content.TransformToVisual(outer).TransformPoint(_lastPointerWindowPos);
+
+                double dy = 0, dx = 0;
+                if (p.Y < 0) dy = p.Y;
+                else if (p.Y > outer.ViewportHeight) dy = p.Y - outer.ViewportHeight;
+                if (outer.ScrollableWidth > 0)
+                {
+                    if (p.X < 0) dx = p.X;
+                    else if (p.X > outer.ViewportWidth) dx = p.X - outer.ViewportWidth;
+                }
+                if (dy == 0 && dx == 0) return;
+
+                // the selection first (the view moves on the next frame), then the scroll
+                if (_dragAnchor < 0)
+                {
+                    ITextSelection sel = Editor.Document.Selection;
+                    bool startActive = (sel.Options & SelectionOptions.StartActive) == SelectionOptions.StartActive;
+                    _dragAnchor = startActive ? sel.EndPosition : sel.StartPosition;
+                }
+                ExtendSelectionToPointer(_dragAnchor);
+
+                double v = outer.VerticalOffset, h = outer.HorizontalOffset;
+                if (dy != 0) v = Math.Max(0, Math.Min(outer.ScrollableHeight, v + Math.Sign(dy) * Math.Min(80, 4 + Math.Abs(dy) * 0.5)));
+                if (dx != 0) h = Math.Max(0, Math.Min(outer.ScrollableWidth, h + Math.Sign(dx) * Math.Min(80, 4 + Math.Abs(dx) * 0.5)));
+                if (Math.Abs(v - outer.VerticalOffset) > 0.01 || Math.Abs(h - outer.HorizontalOffset) > 0.01)
+                {
+                    outer.ChangeView(h, v, null, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("DragScrollTimer_Tick: " + ex.Message);
+            }
+        }
+
+        // selects from the anchor to the text under the mouse pointer (kept inside the page)
+        private void ExtendSelectionToPointer(int anchor)
+        {
+            Point p = Window.Current.Content.TransformToVisual(Editor).TransformPoint(_lastPointerWindowPos);
+            double x = Math.Max(1, Math.Min(Editor.ActualWidth - 2, p.X));
+            double y = Math.Max(1, Math.Min(Editor.ActualHeight - 2, p.Y));
+            Point client = UltraPad.Helpers.EditorCoordinates.ToClient(Editor, Editor, new Point(x, y));
+            ITextRange r = Editor.Document.GetRangeFromPoint(client, PointOptions.ClientCoordinates);
+            int active = r.StartPosition;
+            ITextSelection sel = Editor.Document.Selection;
+            if (active >= anchor)
+            {
+                if (sel.StartPosition == anchor && sel.EndPosition == active) return;
+                sel.SetRange(anchor, active);
+                sel.Options &= ~SelectionOptions.StartActive;
+            }
+            else
+            {
+                if (sel.StartPosition == active && sel.EndPosition == anchor) return;
+                sel.SetRange(active, anchor);
+                sel.Options |= SelectionOptions.StartActive;
+            }
+        }
+
+        private void NoteCaretActivity() => _lastCaretActivity = DateTime.UtcNow;
+
+        // A click in the text moves the caret before our own pointer handler runs, so the "selecting
+        // with the mouse" flag may not be set yet. If the view scrolled then (to bring the clicked
+        // line fully into view, or the old selection after the focus came back from the ribbon), the
+        // text moved under the still pressed button and the editor turned the click into a drag:
+        // the caret jumped and a few lines got selected (#78). So nothing scrolls the view while the
+        // left button is down; dragging past the edge is handled by DragScrollTimer_Tick.
+        private static bool LeftMouseDown()
+        {
+            try
+            {
+                return (Window.Current.CoreWindow.GetKeyState(VirtualKey.LeftButton) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void Editor_KeyDownActivity(object sender, Windows.UI.Xaml.Input.KeyRoutedEventArgs e)
+        {
+            switch (e.Key)
+            {
+                case VirtualKey.Shift: case VirtualKey.Control: case VirtualKey.Menu:
+                case VirtualKey.LeftShift: case VirtualKey.RightShift: case VirtualKey.LeftControl: case VirtualKey.RightControl:
+                case VirtualKey.LeftMenu: case VirtualKey.RightMenu: case VirtualKey.LeftWindows: case VirtualKey.RightWindows:
+                    return;
+            }
+            NoteCaretActivity();
+            _suppressCaretRevealUntil = DateTime.MinValue;
+        }
+
         private void UpdateWheelSelection()
         {
             if (!_wheelSelecting || _wheelAnchor < 0) return;
             try
             {
-                Point p = Window.Current.Content.TransformToVisual(Editor).TransformPoint(_lastPointerWindowPos);
-                double x = Math.Max(1, Math.Min(Editor.ActualWidth - 2, p.X));
-                double y = Math.Max(1, Math.Min(Editor.ActualHeight - 2, p.Y));
-                Point client = UltraPad.Helpers.EditorCoordinates.ToClient(Editor, Editor, new Point(x, y));
-                ITextRange r = Editor.Document.GetRangeFromPoint(client, PointOptions.ClientCoordinates);
-                int active = r.StartPosition;
-                ITextSelection sel = Editor.Document.Selection;
-                if (active >= _wheelAnchor)
-                {
-                    sel.SetRange(_wheelAnchor, active);
-                    sel.Options &= ~SelectionOptions.StartActive;
-                }
-                else
-                {
-                    sel.SetRange(active, _wheelAnchor);
-                    sel.Options |= SelectionOptions.StartActive;
-                }
+                ExtendSelectionToPointer(_wheelAnchor);
             }
             catch (Exception ex)
             {
@@ -1674,7 +1792,15 @@ namespace UltraPad
 
         private async void Window_Activated(object sender, WindowActivatedEventArgs e)
         {
-            if (e.WindowActivationState == CoreWindowActivationState.Deactivated) return;
+            if (e.WindowActivationState == CoreWindowActivationState.Deactivated)
+            {
+                StopDragScroll();
+                _selectingWithMouse = false;
+                _wheelSelecting = false;
+                return;
+            }
+            // the editor gets the focus back right after this; keep the view where the user left it
+            _suppressCaretRevealUntil = DateTime.UtcNow.AddMilliseconds(500);
             await EmbeddedObjectManager.For(Editor).RefreshChangedObjectsAsync();
         }
 
@@ -1686,13 +1812,15 @@ namespace UltraPad
         {
             if (_inPaste) return;
             _inPaste = true;
+            NoteCaretActivity();
+            _suppressCaretRevealUntil = DateTime.MinValue;
             _pictureAdorner?.Materialize(false);
             try
             {
                 if (await ImageInsertHelper.PasteFromClipboardAsync(Editor)) return;
 
                 int start = Editor.Document.Selection.StartPosition;
-                Editor.Document.Selection.Paste(0);
+                if (!await PastePlainTextAsync()) Editor.Document.Selection.Paste(0);
 
                 if (_isEditorDark)
                 {
@@ -1710,6 +1838,56 @@ namespace UltraPad
                 _inPaste = false;
                 _pictureAdorner?.EndCommand();
             }
+        }
+
+        // Plain text (Notepad, browsers and most other apps put no rich text on the clipboard) is
+        // pasted here instead of by the editor: every line break becomes a real paragraph break,
+        // also bare LF ones, and the new paragraphs take the formatting of the paragraph the text
+        // goes into (its spacing before/after, line spacing, indents), like typing Enter would.
+        // Before, the pasted lines could end up looking like one paragraph with plain line breaks.
+        private async Task<bool> PastePlainTextAsync()
+        {
+            string text;
+            try
+            {
+                DataPackageView content = Clipboard.GetContent();
+                if (!content.Contains(StandardDataFormats.Text) || content.Contains(StandardDataFormats.Rtf)) return false;
+                text = await content.GetTextAsync();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("PastePlainTextAsync: " + ex.Message);
+                return false;
+            }
+            if (string.IsNullOrEmpty(text)) return false;
+
+            int nul = text.IndexOf('\0');
+            if (nul >= 0) text = text.Substring(0, nul);
+            text = text.Replace("\r\n", "\r").Replace('\n', '\r').Replace('\u2029', '\r');
+            if (text.Length == 0) return true;
+
+            ITextSelection sel = Editor.Document.Selection;
+            int start = sel.StartPosition;
+            ITextParagraphFormat paragraph = sel.ParagraphFormat.GetClone();
+
+            Editor.Document.BeginUndoGroup();
+            try
+            {
+                sel.SetText(TextSetOptions.None, text);
+                int end = Math.Max(sel.EndPosition, start);
+                if (text.IndexOf('\r') >= 0)
+                {
+                    ITextRange pasted = Editor.Document.GetRange(start, end);
+                    pasted.ParagraphFormat = paragraph;
+                }
+                sel.SetRange(end, end);
+            }
+            finally
+            {
+                Editor.Document.EndUndoGroup();
+            }
+            _isDirty = true;
+            return true;
         }
 
         // Shift+Insert (and clipboard managers like CopyQ that send it) goes through the editor's
@@ -2013,7 +2191,11 @@ namespace UltraPad
                     if (showProgress) ShowLoading(65);
                     rtf = await LegacyPictures.ConvertAsync(rtf);
 
-                    if (_isEditorDark) rtf = RecolorRtfColorTable(rtf, blackToWhite: true);
+                    if (_isEditorDark)
+                    {
+                        string light = rtf;
+                        rtf = await Task.Run(() => RecolorRtfColorTable(light, blackToWhite: true));
+                    }
 
                     if (showProgress) await ShowLoadingFinalStepAsync();
                     Editor.Document.SetText(TextSetOptions.FormatRtf, rtf);
@@ -2403,14 +2585,12 @@ namespace UltraPad
             {
                 CachedFileManager.DeferUpdates(file);
 
-                if (format == DocumentFileFormat.Rtf && !_isEditorDark)
+                if (format == DocumentFileFormat.Rtf)
                 {
-                    using (var stream = await file.OpenAsync(FileAccessMode.ReadWrite))
-                    {
-                        stream.Size = 0;
-                        stream.Seek(0);
-                        Editor.Document.SaveToStream(TextGetOptions.FormatRtf, stream);
-                    }
+                    // pictures are written the way WordPad writes them, so WordPad opens the file
+                    // without "Some content is blocked" (see LegacyPictures.ToWordPadPicturesAsync)
+                    string rtf = await LegacyPictures.ToWordPadPicturesAsync(GetRtfForExport());
+                    await FileIO.WriteBytesAsync(file, DocumentFormats.Serialize(format, rtf, null));
                 }
                 else
                 {
@@ -2503,7 +2683,18 @@ namespace UltraPad
 
         private void editor_SelectionChanged(object sender, RoutedEventArgs e)
         {
-            QueueCaretIntoView();
+            // while selecting with the mouse (dragging, or the wheel with the button held) the view is
+            // already scrolled by that; following the caret here as well made it jump back and forth
+            ITextSelection currentSelection = Editor.Document.Selection;
+            int selStart = currentSelection.StartPosition, selEnd = currentSelection.EndPosition;
+            bool moved = selStart != _lastSelStart || selEnd != _lastSelEnd;
+            _lastSelStart = selStart;
+            _lastSelEnd = selEnd;
+            if (moved && DateTime.UtcNow >= _suppressCaretRevealUntil)
+            {
+                NoteCaretActivity();
+                if (!_selectingWithMouse && !_wheelSelecting) QueueCaretIntoView();
+            }
             HideSelectionBarIfCollapsed();
 
             if (Editor.Document.Selection.CharacterFormat.Size > 0)
@@ -3029,6 +3220,42 @@ namespace UltraPad
             }
         }
 
+        // When the editor gets the focus (a click on the page after scrolling down), Windows asks the
+        // page's scroll viewer to show the whole editor, which scrolled back to the top of the document.
+        // Only requests for a small area (the caret while typing or moving it) are let through.
+        private void Editor_BringIntoViewRequested(Windows.UI.Xaml.UIElement sender, Windows.UI.Xaml.BringIntoViewRequestedEventArgs args)
+        {
+            if (_pictureAdorner?.IsDragging ?? false)
+            {
+                args.Handled = true;
+                return;
+            }
+
+            // while selecting with the mouse or the wheel, the scrolling is done here (see
+            // DragScrollTimer_Tick and Editor_PointerWheelChangedAll); the editor's own requests to
+            // show the moving end of the selection fought with it and made the view jitter
+            if (_selectingWithMouse || _wheelSelecting || LeftMouseDown())
+            {
+                args.Handled = true;
+                return;
+            }
+
+            // after switching back from another window the editor gets the focus again and asks to
+            // show the caret; the user may have scrolled away from it on purpose, so the view stays
+            // where it is until the caret is actually moved or the text changed
+            DateTime now = DateTime.UtcNow;
+            if (now < _suppressCaretRevealUntil || now - _lastCaretActivity > TimeSpan.FromMilliseconds(700))
+            {
+                args.Handled = true;
+                return;
+            }
+
+            Windows.Foundation.Rect target = args.TargetRect;
+            bool wholeEditor = args.TargetElement == Editor
+                && (target.IsEmpty || target.Height >= Editor.ActualHeight - 1 || target.Height > RichTextScrollView.ViewportHeight);
+            if (wholeEditor) args.Handled = true;
+        }
+
         private void ContextListStylesGrid_Loaded(object sender, Windows.UI.Xaml.RoutedEventArgs e)
         {
             UltraPad.UltraPadUI.Ribbon.ParagraphToolbar.HighlightCurrentListStyle(sender as Windows.UI.Xaml.Controls.Panel, Editor);
@@ -3132,8 +3359,15 @@ namespace UltraPad
                 try
                 {
                     if (!withoutFocusNow && FocusManager.GetFocusedElement() != Editor) return;
+                    // never scroll while the mouse button is held (see LeftMouseDown)
+                    if (_selectingWithMouse || _wheelSelecting || LeftMouseDown()) return;
                     ITextSelection sel = Editor.Document.Selection;
-                    ITextRange caret = Editor.Document.GetRange(sel.EndPosition, sel.EndPosition);
+                    // the end of the selection the user is moving (the caret), not always the end of
+                    // the text: a selection made upwards has its active end at the start, and showing
+                    // its far end threw the view to the bottom of it
+                    bool startActive = (sel.Options & SelectionOptions.StartActive) == SelectionOptions.StartActive;
+                    int caretPosition = startActive ? sel.StartPosition : sel.EndPosition;
+                    ITextRange caret = Editor.Document.GetRange(caretPosition, caretPosition);
                     caret.GetRect(PointOptions.ClientCoordinates, out Rect r, out _);
                     if (r.Height <= 0) return;
                     Rect v = EditorCoordinates.FromClient(Editor, RichTextScrollView, r);
