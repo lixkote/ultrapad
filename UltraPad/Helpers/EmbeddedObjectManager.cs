@@ -258,9 +258,12 @@ namespace UltraPad.Helpers
                     int selStart = sel.StartPosition, selEnd = sel.EndPosition;
                     int start = obj.Range.StartPosition;
 
-                    sel.SetRange(start, start + 1);
+                    sel.SetRange(start, start);
                     if (await ImageInsertHelper.InsertFileAsync(_editor, obj.File, selectPicture: false))
                     {
+                        ITextRange old = _editor.Document.GetRange(start + 1, start + 2);
+                        old.GetText(TextGetOptions.None, out string oldText);
+                        if (oldText == ObjectChar.ToString()) old.SetText(TextSetOptions.None, string.Empty);
                         obj.Range = _editor.Document.GetRange(start, start + 1);
                     }
                     obj.Modified = props.DateModified;
