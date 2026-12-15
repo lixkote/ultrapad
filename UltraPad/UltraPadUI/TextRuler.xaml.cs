@@ -75,7 +75,6 @@ namespace UltraPad.UltraPadUI
 
         public event EventHandler ParagraphDialogRequested;
 
-        public event EventHandler TabsDialogRequested;
 
         public TextRuler()
         {
@@ -592,9 +591,10 @@ namespace UltraPad.UltraPadUI
         {
             Point p = e.GetPosition(RulerCanvas);
             DragTarget target = HitTest(p, out TabStop _);
+            // a double click on the ruler no longer opens the Tabs dialog (the first click of it
+            // already adds a tab, so it popped up almost every time)
             if (target == DragTarget.Tab)
             {
-                TabsDialogRequested?.Invoke(this, EventArgs.Empty);
                 e.Handled = true;
             }
             else if (target != DragTarget.None)

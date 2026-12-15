@@ -3,8 +3,8 @@
 The UltraPad app is a modern free-software unofficial replacement for the classic rich text editor that used to ship with Windows. 
 It is free and open source, aims to provide the same functionality as its predecessor, with a fresh and updated look, and some new useful features here and there.
 
-![UltraPad Screenshot in light mode](https://raw.githubusercontent.com/lixkote/ultrapad/refs/heads/main/Previews/lightp.png)
-![UltraPad Screenshot in dark mode](https://raw.githubusercontent.com/lixkote/ultrapad/refs/heads/main/Previews/darkp.png)
+![UltraPad Screenshot in light mode](https://raw.githubusercontent.com/lixkote/ultrapad/refs/heads/main/Previews/lightnew.png)
+![UltraPad Screenshot in dark mode](https://raw.githubusercontent.com/lixkote/ultrapad/refs/heads/main/Previews/darknew.png)
 
 ## Features
 - Most features of the classic Windows editor, such as rich text editing and inserting various multimedia items reimplemented
