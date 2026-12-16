@@ -384,58 +384,8 @@ namespace UltraPad.Helpers
             }
             if (pixels.Length < (long)width * height * 4) return null;
 
-            // 24-bit DIB, bottom-up; transparent parts are put on white like WordPad does
-            int stride = (width * 3 + 3) & ~3;
-            long dibLength = 40L + (long)stride * height;
-            long recordWords = (28 + dibLength + 1) / 2;
-            long totalWords = 9 + 5 + 5 + recordWords + 3;
-            if (totalWords * 2 > int.MaxValue / 2) return null;
-
-            var wmf = new byte[totalWords * 2];
-            int o = 0;
-            // META_HEADER
-            W16(wmf, ref o, 1); W16(wmf, ref o, 9); W16(wmf, ref o, 0x0300);
-            W32(wmf, ref o, (uint)totalWords); W16(wmf, ref o, 0);
-            W32(wmf, ref o, (uint)recordWords); W16(wmf, ref o, 0);
-            // META_SETWINDOWORG (y, x) and META_SETWINDOWEXT (height, width)
-            W32(wmf, ref o, 5); W16(wmf, ref o, 0x020B); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
-            W32(wmf, ref o, 5); W16(wmf, ref o, 0x020C); W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width);
-            // META_STRETCHDIB: SRCCOPY, DIB_RGB_COLORS, source and destination rectangles, then the DIB
-            W32(wmf, ref o, (uint)recordWords); W16(wmf, ref o, 0x0F43);
-            W32(wmf, ref o, 0x00CC0020); W16(wmf, ref o, 0);
-            W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
-            W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
-            // BITMAPINFOHEADER
-            W32(wmf, ref o, 40); W32(wmf, ref o, (uint)width); W32(wmf, ref o, (uint)height);
-            W16(wmf, ref o, 1); W16(wmf, ref o, 24); W32(wmf, ref o, 0);
-            W32(wmf, ref o, (uint)((long)stride * height)); W32(wmf, ref o, 3780); W32(wmf, ref o, 3780);
-            W32(wmf, ref o, 0); W32(wmf, ref o, 0);
-            for (int y = height - 1; y >= 0; y--)
-            {
-                int row = o;
-                int src = y * width * 4;
-                for (int x = 0; x < width; x++, src += 4)
-                {
-                    int a = pixels[src + 3];
-                    if (a == 255)
-                    {
-                        wmf[row++] = pixels[src];
-                        wmf[row++] = pixels[src + 1];
-                        wmf[row++] = pixels[src + 2];
-                    }
-                    else
-                    {
-                        int white = 255 * (255 - a);
-                        wmf[row++] = (byte)((pixels[src] * a + white) / 255);
-                        wmf[row++] = (byte)((pixels[src + 1] * a + white) / 255);
-                        wmf[row++] = (byte)((pixels[src + 2] * a + white) / 255);
-                    }
-                }
-                o += stride;
-            }
-            if ((dibLength & 1) == 1) o++;
-            // META_EOF
-            W32(wmf, ref o, 3); W16(wmf, ref o, 0);
+            byte[] wmf = BuildWmf(pixels, width, height);
+            if (wmf == null) return null;
 
             info.Words.TryGetValue("picwgoal", out int goalWidth);
             info.Words.TryGetValue("pichgoal", out int goalHeight);
@@ -458,6 +408,63 @@ namespace UltraPad.Helpers
             AppendHex(rtf, wmf);
             rtf.Append('}');
             return rtf.ToString();
+        }
+
+        // A Windows metafile (the data of \wmetafile8) that draws the bitmap: SETMAPMODE(8),
+        // SETWINDOWORG, SETWINDOWEXT, one STRETCHDIB record with a 24-bit bottom-up DIB, EOF.
+        // That is the layout WordPad writes. Returns null for a picture with transparent pixels,
+        // which a 24-bit bitmap can't hold, so those stay PNG instead of being flattened onto white.
+        internal static byte[] BuildWmf(byte[] pixels, int width, int height)
+        {
+            if (width <= 0 || height <= 0 || width > 32767 || height > 32767) return null;
+            if (pixels == null || pixels.Length < (long)width * height * 4) return null;
+            for (long i = 3, n = (long)width * height * 4; i < n; i += 4)
+            {
+                if (pixels[i] != 255) return null;
+            }
+
+            int stride = (width * 3 + 3) & ~3;
+            long dibLength = 40L + (long)stride * height;
+            long recordWords = (28 + dibLength) / 2;
+            long totalWords = 9 + 4 + 5 + 5 + recordWords + 3;
+            if (totalWords * 2 > int.MaxValue / 2 || recordWords > uint.MaxValue) return null;
+
+            var wmf = new byte[totalWords * 2];
+            int o = 0;
+            // META_HEADER: type 1 (memory), 9 words, version 3.0, size in words, no objects, largest record, no members
+            W16(wmf, ref o, 1); W16(wmf, ref o, 9); W16(wmf, ref o, 0x0300);
+            W32(wmf, ref o, (uint)totalWords); W16(wmf, ref o, 0);
+            W32(wmf, ref o, (uint)recordWords); W16(wmf, ref o, 0);
+            // META_SETMAPMODE(MM_ANISOTROPIC)
+            W32(wmf, ref o, 4); W16(wmf, ref o, 0x0103); W16(wmf, ref o, 8);
+            // META_SETWINDOWORG (y, x) and META_SETWINDOWEXT (height, width)
+            W32(wmf, ref o, 5); W16(wmf, ref o, 0x020B); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
+            W32(wmf, ref o, 5); W16(wmf, ref o, 0x020C); W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width);
+            // META_STRETCHDIB: SRCCOPY, DIB_RGB_COLORS, source rectangle, destination rectangle, then the DIB
+            W32(wmf, ref o, (uint)recordWords); W16(wmf, ref o, 0x0F43);
+            W32(wmf, ref o, 0x00CC0020); W16(wmf, ref o, 0);
+            W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
+            W16(wmf, ref o, (ushort)height); W16(wmf, ref o, (ushort)width); W16(wmf, ref o, 0); W16(wmf, ref o, 0);
+            // BITMAPINFOHEADER
+            W32(wmf, ref o, 40); W32(wmf, ref o, (uint)width); W32(wmf, ref o, (uint)height);
+            W16(wmf, ref o, 1); W16(wmf, ref o, 24); W32(wmf, ref o, 0);
+            W32(wmf, ref o, (uint)((long)stride * height)); W32(wmf, ref o, 3780); W32(wmf, ref o, 3780);
+            W32(wmf, ref o, 0); W32(wmf, ref o, 0);
+            for (int y = height - 1; y >= 0; y--)
+            {
+                int row = o;
+                int src = y * width * 4;
+                for (int x = 0; x < width; x++, src += 4)
+                {
+                    wmf[row++] = pixels[src];
+                    wmf[row++] = pixels[src + 1];
+                    wmf[row++] = pixels[src + 2];
+                }
+                o += stride;
+            }
+            // META_EOF
+            W32(wmf, ref o, 3); W16(wmf, ref o, 0);
+            return o == wmf.Length ? wmf : null;
         }
 
         private static void AppendHex(StringBuilder rtf, byte[] bytes)

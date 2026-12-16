@@ -1238,7 +1238,11 @@ namespace UltraPad
             NoteCaretActivity();
             _suppressCaretRevealUntil = DateTime.MinValue;
             _dragAnchor = -1;
-            if (_selectingWithMouse) StartDragScroll();
+            if (_selectingWithMouse)
+            {
+                if (!ShiftDown()) TakeClickAnchor(point.Position);
+                StartDragScroll();
+            }
             SetLinkHover(null, false);
         }
 
@@ -1457,9 +1461,7 @@ namespace UltraPad
 
             if (!_wheelSelecting)
             {
-                ITextSelection sel = Editor.Document.Selection;
-                bool startActive = (sel.Options & SelectionOptions.StartActive) == SelectionOptions.StartActive;
-                _wheelAnchor = startActive ? sel.EndPosition : sel.StartPosition;
+                _wheelAnchor = ResolveSelectionAnchor();
                 _wheelSelecting = true;
             }
 
@@ -1509,8 +1511,11 @@ namespace UltraPad
 
         private void DragScrollTimer_Tick(object sender, object e)
         {
-            if (!_selectingWithMouse || (_pictureAdorner?.IsDragging ?? false))
+            // also stops when the button was released where no pointer event reached us
+            // (outside of the window, or the capture was taken away)
+            if (!_selectingWithMouse || (_pictureAdorner?.IsDragging ?? false) || !LeftMouseDown())
             {
+                _selectingWithMouse = false;
                 StopDragScroll();
                 return;
             }
@@ -1530,13 +1535,7 @@ namespace UltraPad
                 if (dy == 0 && dx == 0) return;
 
                 // the selection first (the view moves on the next frame), then the scroll
-                if (_dragAnchor < 0)
-                {
-                    ITextSelection sel = Editor.Document.Selection;
-                    bool startActive = (sel.Options & SelectionOptions.StartActive) == SelectionOptions.StartActive;
-                    _dragAnchor = startActive ? sel.EndPosition : sel.StartPosition;
-                }
-                ExtendSelectionToPointer(_dragAnchor);
+                ExtendSelectionToPointer(ResolveSelectionAnchor());
 
                 double v = outer.VerticalOffset, h = outer.HorizontalOffset;
                 if (dy != 0) v = Math.Max(0, Math.Min(outer.ScrollableHeight, v + Math.Sign(dy) * Math.Min(80, 4 + Math.Abs(dy) * 0.5)));
@@ -1577,6 +1576,44 @@ namespace UltraPad
         }
 
         private void NoteCaretActivity() => _lastCaretActivity = DateTime.UtcNow;
+
+        private static bool ShiftDown()
+        {
+            try
+            {
+                return (Window.Current.CoreWindow.GetKeyState(VirtualKey.Shift) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // The fixed end of the selection that is being dragged. Which end the user moves isn't always
+        // reported by the editor (the StartActive option), so it is remembered from the click: the
+        // caret where the button went down, or, when the editor has already put the caret there, now.
+        private void TakeClickAnchor(Point position)
+        {
+            try
+            {
+                ITextSelection sel = Editor.Document.Selection;
+                if (sel.Length != 0) return;
+                Point client = UltraPad.Helpers.EditorCoordinates.ToClient(Editor, Editor, position);
+                int clicked = Editor.Document.GetRangeFromPoint(client, PointOptions.ClientCoordinates).StartPosition;
+                if (Math.Abs(sel.StartPosition - clicked) <= 1) _dragAnchor = sel.StartPosition;
+            }
+            catch
+            {
+            }
+        }
+
+        private int ResolveSelectionAnchor()
+        {
+            if (_dragAnchor >= 0) return _dragAnchor;
+            ITextSelection sel = Editor.Document.Selection;
+            bool startActive = (sel.Options & SelectionOptions.StartActive) == SelectionOptions.StartActive;
+            return startActive ? sel.EndPosition : sel.StartPosition;
+        }
 
         // A click in the text moves the caret before our own pointer handler runs, so the "selecting
         // with the mouse" flag may not be set yet. If the view scrolled then (to bring the clicked
@@ -2690,6 +2727,8 @@ namespace UltraPad
             bool moved = selStart != _lastSelStart || selEnd != _lastSelEnd;
             _lastSelStart = selStart;
             _lastSelEnd = selEnd;
+            // the first caret of a mouse selection is where the button went down: the fixed end of it
+            if (_selectingWithMouse && _dragAnchor < 0 && selStart == selEnd && !ShiftDown()) _dragAnchor = selStart;
             if (moved && DateTime.UtcNow >= _suppressCaretRevealUntil)
             {
                 NoteCaretActivity();
